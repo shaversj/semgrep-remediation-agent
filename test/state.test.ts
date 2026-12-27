@@ -295,3 +295,95 @@ it.each([true, false])(
     }
   },
 );
+
+const inspection = {
+  githubId: 987,
+  deployment: config.deployment,
+  project: config.project,
+  branch: config.branch,
+  branchId: config.branchId,
+  commit: "a".repeat(40),
+  digest: "b".repeat(64),
+  issues: 12,
+  reproduced: 9,
+  skipped: 3,
+};
+const exclusions = ["1", "2", "3"].map((id) => ({ id, reason: "Excluded" }));
+
+it("commits inspection evidence once and never infers it from history", () => {
+  const dir = fixture();
+  const store = new Store(dir);
+  try {
+    const ledger = store.ledger(config);
+    ledger.ingest("partial", [], [], [], "partial");
+    ledger.ingest("stale", [], [{ id: "scan:stale", reason: "Stale base" }]);
+    expect(
+      ledger.ingest("current", [], exclusions, ["older"], inspection),
+    ).toBe(true);
+    expect(
+      ledger.ingest("current", [], exclusions, [], {
+        ...inspection,
+        reproduced: 0,
+      }),
+    ).toBe(false);
+  } finally {
+    store.close();
+  }
+  const read = new Store(dir, { readOnly: true });
+  try {
+    expect(read.ledger(config).inspection("current")).toEqual(inspection);
+    for (const id of ["older", "stale", "partial"])
+      expect(read.ledger(config).inspection(id)).toBeUndefined();
+    expect(
+      read.ledger({ ...config, repo: "other/repo" }).inspection("current"),
+    ).toBeUndefined();
+    expect(
+      read.ledger({ ...config, mode: "verify" }).inspection("current"),
+    ).toBeUndefined();
+  } finally {
+    read.close();
+  }
+});
+
+it("rolls back the entire scan when saving the inspection fails", () => {
+  const dir = fixture();
+  new Store(dir).close();
+  const db = new DatabaseSync(join(dir, "remediation.sqlite"));
+  db.exec(
+    "CREATE TRIGGER fail BEFORE INSERT ON inspection_results BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+  );
+  db.close();
+  const store = new Store(dir);
+  try {
+    const ledger = store.ledger(config);
+    expect(() =>
+      ledger.ingest("current", [], exclusions, ["older"], inspection),
+    ).toThrow("disk full");
+    expect(ledger.initialized()).toBe(false);
+    expect(ledger.inspection("current")).toBeUndefined();
+  } finally {
+    store.close();
+  }
+});
+
+it("can read an older registry before any schema upgrade", () => {
+  const dir = fixture();
+  const db = new DatabaseSync(join(dir, "remediation.sqlite"));
+  db.exec(
+    "CREATE TABLE scans(repository_id TEXT,mode TEXT,id TEXT,skipped TEXT)",
+  );
+  db.prepare("INSERT INTO scans VALUES(?,?,?,?)").run(
+    config.repo,
+    "inspect",
+    "old",
+    "[]",
+  );
+  db.close();
+  const store = new Store(dir, { readOnly: true });
+  try {
+    expect(store.ledger(config).seen("old")).toBe(true);
+    expect(store.ledger(config).inspection("old")).toBeUndefined();
+  } finally {
+    store.close();
+  }
+});

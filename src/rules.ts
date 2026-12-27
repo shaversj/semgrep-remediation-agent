@@ -1,10 +1,21 @@
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { parseEnv } from "node:util";
 import { extname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parse } from "yaml";
 import { z } from "zod";
+
+import { remaining } from "./deadline.js";
 
 export const common = [
   "p/default",
@@ -78,7 +89,7 @@ export function resolveRules(names: string[], sources: Record<string, Rule[]>) {
 function parsePack(text: string) {
   return pack.parse(parse(text, { schema: "core", maxAliasCount: 1000 })).rules;
 }
-const packPath = (dir: string, name: string) => {
+export const packPath = (dir: string, name: string) => {
   if (!/^p\/[a-z0-9-]+$/.test(name)) throw Error("Invalid pack name");
   return join(dir, name.slice(2) + ".json");
 };
@@ -110,39 +121,64 @@ export function policyRules(path: string) {
   return parsePack(readFileSync(path, "utf8"));
 }
 
-async function prepare() {
-  const token =
-    process.env.SEMGREP_APP_TOKEN ||
-    parseEnv(readFileSync(".env", "utf8")).SEMGREP_APP_TOKEN;
-  if (!token) throw Error("Missing SEMGREP_APP_TOKEN");
-  const dir = process.env.RULES_DIR || ".state/pro-rules";
+export async function preparePacks(
+  dir: string,
+  names: string[],
+  token: string,
+  {
+    progress,
+    saved,
+  }: {
+    progress?: (name: string) => void;
+    saved?: (name: string, count: number) => void;
+  } = {},
+) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  for (const name of new Set([
-    ...common,
-    ...process.argv.slice(2).map((x) => "p/" + x),
-  ])) {
+  for (const name of new Set(names)) {
+    progress?.(name);
     const path = packPath(dir, name);
     if (existsSync(path)) continue;
     const response = await fetch("https://semgrep.dev/c/" + name, {
       headers: { Authorization: "Bearer " + token },
       redirect: "error",
-      signal: AbortSignal.timeout(60000),
+      signal: AbortSignal.timeout(remaining(60000)),
     });
     if (!response.ok)
       throw Error("Cannot resolve " + name + " (" + response.status + ")");
     const rules = parsePack(await response.text());
-    writeFileSync(
-      path,
-      JSON.stringify({
-        name,
-        authenticated: true,
-        digest: digest(JSON.stringify(rules)),
-        rules,
-      }),
-      { mode: 0o600, flag: "wx" },
-    );
-    console.log(name, rules.length);
+    const partial = path + "." + randomUUID() + ".tmp";
+    const fd = openSync(partial, "wx", 0o600);
+    try {
+      writeFileSync(
+        fd,
+        JSON.stringify({
+          name,
+          authenticated: true,
+          digest: digest(JSON.stringify(rules)),
+          rules,
+        }),
+      );
+      // Publish only complete packs, without replacing a pin another downloader just saved.
+      linkSync(partial, path);
+    } finally {
+      closeSync(fd);
+      unlinkSync(partial);
+    }
+    saved?.(name, rules.length);
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
-  await prepare();
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  const token =
+    process.env.SEMGREP_APP_TOKEN ||
+    parseEnv(readFileSync(".env", "utf8")).SEMGREP_APP_TOKEN;
+  if (!token) throw Error("Missing SEMGREP_APP_TOKEN");
+  await preparePacks(
+    process.env.RULES_DIR || ".state/pro-rules",
+    [...common, ...process.argv.slice(2).map((x) => "p/" + x)],
+    token,
+    { saved: console.log },
+  );
+}

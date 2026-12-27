@@ -52,6 +52,7 @@ async function pages<T>(
   field: string,
   schema: z.ZodType<T>,
   key: (row: T) => string,
+  range: "all" | "first-page" = "all",
 ) {
   const results = new Map<string, T>(),
     seen = new Set<string>();
@@ -78,7 +79,7 @@ async function pages<T>(
         throw Error("Incomplete pagination");
       seen.add(cursor);
     }
-  } while (cursor);
+  } while (cursor && range === "all");
   return [...results.values()];
 }
 export function semgrepRequest(token: string) {
@@ -205,7 +206,7 @@ export function client(
           (s.exitCode === undefined || [0, 1].includes(s.exitCode)),
       );
     },
-    async issues() {
+    async issues(range: "all" | "first-page" = "all") {
       const list = await pages(
         request,
         "agent/deployments/" + app.deployment + "/issues",
@@ -216,6 +217,7 @@ export function client(
         "issues",
         z.object({ issue: issueSchema }),
         (row) => row.issue.id,
+        range,
       );
       return list.map((r) => r.issue);
     },

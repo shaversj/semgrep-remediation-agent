@@ -23,6 +23,8 @@ import type { StopReason } from "./tools.js";
 import { drive, pendingDraft } from "./workflow.js";
 import type { Pass } from "./workflow.js";
 import { github } from "./github.js";
+import type { Access } from "./github.js";
+import type { RuleSnapshot } from "./rules.js";
 
 // Preserve the pre-migration policy hash. Runtime limits and scheduling do not
 // change the approved source, check commands or delivery policy.
@@ -36,17 +38,60 @@ export function policyDigest({
   return digest(JSON.stringify([policy, semgrepImage]));
 }
 
-async function processRepository(store: Store, c: Config, pass: Pass) {
-  const protectedValues: string[] = [];
-  const { token, api, model } = load(c, protectedValues);
-  const app = await appFor(c.repo, c.githubId);
-  if (c.bot !== app.bot) throw Error("GitHub bot changed");
-  const access = await app.access(c.mode, protectedValues);
+type GuidedInspection = {
+  config: Config;
+  latest: Scan;
+  rules: RuleSnapshot;
+  access: Access;
+  token: string;
+  api: string;
+  protectedValues: string[];
+  checkTarget: () => Promise<Scan[]>;
+  stage: (action: string) => void;
+};
+
+export async function inspectOnce(store: Store, target: GuidedInspection) {
+  const { config, latest } = target;
+  if (
+    config.mode !== "inspect" ||
+    config.scheduled ||
+    !config.githubId ||
+    target.access.writer ||
+    !isDeepStrictEqual(config, store.repository(config.repo)) ||
+    store.ledger(config).seen(latest.id)
+  )
+    throw Error("Invalid inspection target");
+  await processRepository(store, config, "work", target);
+  const saved = store.ledger(config).inspection(latest.id);
+  if (!saved) throw Error("Missing inspection result");
+  return saved;
+}
+
+async function processRepository(
+  store: Store,
+  c: Config,
+  pass: Pass,
+  guided?: GuidedInspection,
+) {
+  const protectedValues = guided?.protectedValues ?? [];
+  const { token, api, model } = guided
+    ? { token: guided.token, api: guided.api, model: undefined }
+    : load(c, protectedValues);
+  let access = guided?.access;
+  if (!access) {
+    const app = await appFor(c.repo, c.githubId);
+    if (c.bot !== app.bot) throw Error("GitHub bot changed");
+    access = await app.access(c.mode, protectedValues);
+  }
   const sem = client(c, api);
   const dir = directory(c, store.dir);
   const db = store.ledger(c);
+  guided?.stage(
+    "Git archive · Check local storage and Git access before retrying.",
+  );
   const git = new Archive(dir);
   const gh = github(c, git, access);
+  const { reader } = access;
   const policy = policyDigest(c);
   const component = (name: string) => {
     const found = c.components.find((x) => x.name === name);
@@ -73,7 +118,11 @@ async function processRepository(store: Store, c: Config, pass: Pass) {
   let blocked = false;
   const baselines = new Map<string, Hit[]>();
   async function processScan(s: Scan, historical: string[]) {
+    guided?.stage(
+      "GitHub branch · Check the default branch tip and retry setup.",
+    );
     if ((await gh.base()) !== s.commit) {
+      if (guided) throw Error("Stale inspection");
       db.ingest(
         s.id,
         [],
@@ -82,7 +131,13 @@ async function processRepository(store: Store, c: Config, pass: Pass) {
       );
       return;
     }
+    guided?.stage(
+      "Semgrep findings · Ask the deployment owner to check findings read access.",
+    );
     const issues = await sem.issues();
+    const incomplete =
+      !issues.length && (s.reportedFindingsCounts?.code ?? 0) !== 0;
+    if (guided && incomplete) throw Error("Incomplete issue list");
     const skipped: Skipped[] = [];
     const scope = {
       repo: c.repo,
@@ -124,15 +179,28 @@ async function processRepository(store: Store, c: Config, pass: Pass) {
       return [{ issue, name: parts[0].name }];
     });
     if (c.mode !== "inspect" && !candidates.length) {
-      if (!issues.length && s.reportedFindingsCounts?.code)
-        throw Error("Incomplete issue list");
+      if (incomplete) throw Error("Incomplete issue list");
       db.ingest(s.id, [], skipped, historical);
       return;
     }
-    git.fetch(c.repo, s.commit, await access.reader());
+    guided?.stage(
+      "Git archive · Verify Contents read and that the commit contains only regular UTF-8 files.",
+    );
+    git.fetch(c.repo, s.commit, await reader());
     const files = git.tree(s.commit);
-    const rules = pinned(files);
+    const rules = guided?.rules ?? pinned(files);
+    if (
+      guided &&
+      !isDeepStrictEqual(selectPacks(Object.keys(files)).packs, rules.packs)
+    )
+      throw Error("Tree changed");
+    guided?.stage(
+      "Semgrep Pro · Check Pro access, rules and full file coverage before retrying.",
+    );
     const before = await full(files, rules);
+    guided?.stage(
+      "Inspection · Check the local scan association report before retrying.",
+    );
     baselines.set(s.commit, before);
     const path = dir + "/reports/" + s.id + ".json";
     const report = existsSync(path)
@@ -162,6 +230,7 @@ async function processRepository(store: Store, c: Config, pass: Pass) {
       }
     }
     const seeds: Seed[] = [];
+    let reproduced = 0;
     for (const [name, list] of buckets) {
       const counts = new Map<string, number>();
       const occurrence = (h: Hit) => JSON.stringify([h.path, h.line, h.rule]);
@@ -175,7 +244,10 @@ async function processRepository(store: Store, c: Config, pass: Pass) {
         skipped.push({ id: h.id, reason: "Ambiguous occurrence" });
         return false;
       });
-      if (c.mode === "inspect") continue;
+      if (c.mode === "inspect") {
+        reproduced += unique.length;
+        continue;
+      }
       const grouped = Map.groupBy(unique, (h) => resume.get(h.id));
       for (const [job, targets] of grouped) {
         if (job) seeds.push({ ...source, targets, diagnosis: job.diagnosis });
@@ -207,20 +279,44 @@ async function processRepository(store: Store, c: Config, pass: Pass) {
       for (const [id, reason] of declined)
         skipped.push({ id, reason: "Diagnosis declined (" + reason + ")" });
     }
-    console.log(
-      JSON.stringify({
-        repo: c.repo,
-        mode: c.mode,
-        scan: s.id,
-        issues: issues.length,
-        skipped: skipped.length,
-        groups: seeds.length,
-        languages: rules.languages,
-        packs: rules.packs,
-        digest: rules.digest,
-      }),
-    );
-    db.ingest(s.id, seeds, skipped, historical);
+    if (!guided)
+      console.log(
+        JSON.stringify({
+          repo: c.repo,
+          mode: c.mode,
+          scan: s.id,
+          issues: issues.length,
+          skipped: skipped.length,
+          groups: seeds.length,
+          languages: rules.languages,
+          packs: rules.packs,
+          digest: rules.digest,
+        }),
+      );
+    if (guided) {
+      await guided.checkTarget();
+      guided.stage(
+        "Saving inspection failed. Check worker storage and retry setup.",
+      );
+      remaining();
+    }
+    const result =
+      c.mode === "inspect" && c.githubId && !incomplete
+        ? {
+            githubId: c.githubId,
+            deployment: c.deployment,
+            project: c.project,
+            branch: c.branch,
+            branchId: c.branchId,
+            commit: s.commit,
+            digest: rules.digest,
+            issues: issues.length,
+            reproduced,
+            skipped: skipped.length,
+          }
+        : undefined;
+    const committed = db.ingest(s.id, seeds, skipped, historical, result);
+    if (guided && !committed) throw Error("Duplicate inspection");
   }
   const current = async (j: Job) => {
     if (
@@ -243,16 +339,23 @@ async function processRepository(store: Store, c: Config, pass: Pass) {
       ),
     );
   };
+  const history = (scans: Scan[], s: Scan, initial: boolean) =>
+    initial ? scans.filter((r) => r.id !== s.id).map((r) => r.id) : [];
+  if (guided) {
+    const scans = await guided.checkTarget();
+    await processScan(
+      guided.latest,
+      history(scans, guided.latest, !db.initialized()),
+    );
+    return true;
+  }
   if (pass === "work")
     try {
       const scans = await sem.scans();
       const initial = !db.initialized();
       for (const s of pending(scans, !initial, (id) => db.seen(id))) {
         remaining();
-        await processScan(
-          s,
-          initial ? scans.filter((r) => r.id !== s.id).map((r) => r.id) : [],
-        );
+        await processScan(s, history(scans, s, initial));
       }
     } catch (error) {
       if (error instanceof RepositoryTimeout) throw error;

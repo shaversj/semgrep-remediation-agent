@@ -126,7 +126,10 @@ const commit = z.object({
   tree: z.object({ sha: z.string() }),
   parents: z.array(z.object({ sha: z.string() })),
 });
-type Access = { reader: () => Promise<string>; writer?: () => Promise<string> };
+export type Access = {
+  reader: () => Promise<string>;
+  writer?: () => Promise<string>;
+};
 async function api(
   token: string,
   method: string,
@@ -281,6 +284,19 @@ export function githubRequest({ reader, writer }: Access): Request {
     return api(await credential(), method, path, data);
   };
 }
+export async function branchTip(
+  get: (suffix: string) => Promise<unknown>,
+  branch: string,
+) {
+  const info = z.object({ default_branch: z.string() }).parse(await get(""));
+  if (info.default_branch !== branch) throw Error("Default branch changed");
+  return sha(
+    z
+      .object({ object: z.object({ sha: z.string() }) })
+      .parse(await get("/git/ref/heads/" + branch)).object.sha,
+  );
+}
+
 export function github(
   c: Config,
   git: Pick<Archive, "push">,
@@ -290,15 +306,7 @@ export function github(
   const { reader, writer } = access;
   const repo = "repos/" + c.repo;
   const get = (suffix: string) => request("GET", repo + suffix);
-  async function base() {
-    const info = z.object({ default_branch: z.string() }).parse(await get(""));
-    if (info.default_branch !== c.branch) throw Error("Default branch changed");
-    return sha(
-      z
-        .object({ object: z.object({ sha: z.string() }) })
-        .parse(await get("/git/ref/heads/" + c.branch)).object.sha,
-    );
-  }
+  const base = () => branchTip(get, c.branch);
   async function page(path: string, field: string) {
     const raw = z
       .object({ total_count: z.number() })

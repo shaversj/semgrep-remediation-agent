@@ -1,7 +1,14 @@
 import { pathToFileURL } from "node:url";
 import { parse } from "yaml";
 import { z } from "zod";
-import { appFor, readConfig, readEnv, repository, settings } from "./config.js";
+import {
+  appFor,
+  readConfig,
+  workerSettings,
+  repository,
+  settings,
+} from "./config.js";
+import type { Config } from "./config.js";
 import { safePath } from "./container.js";
 import { githubRequest } from "./github.js";
 import type { Request } from "./github.js";
@@ -15,10 +22,23 @@ const manifest =
 const workflow = /^\.github\/workflows\/[\w.-]+\.ya?ml$/;
 const ownership = [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"];
 
-async function suggest(
+export async function repositoryInfo(repo: string, github: Request) {
+  const base = "repos/" + repository.parse(repo);
+  const get = (path: string) => github("GET", base + path);
+  const { id: githubId, default_branch: branch } = z
+    .object({
+      id: z.number().int().positive(),
+      full_name: z.literal(repo),
+      default_branch: z.string(),
+    })
+    .parse(await get(""));
+  return { get, branch, githubId };
+}
+
+export async function repositoryFiles(
   get: (path: string) => Promise<unknown>,
   branch: string,
-  actions: boolean,
+  inspection = false,
 ) {
   const { tree } = z
     .object({
@@ -36,9 +56,21 @@ async function suggest(
     .parse(
       await get("/git/trees/" + encodeURIComponent(branch) + "?recursive=1"),
     );
-  const files = tree.filter(
-    (f) => f.type === "blob" && /^100(644|755)$/.test(f.mode),
-  );
+  return tree.filter((f) => {
+    if (f.type === "blob" && /^100(644|755)$/.test(f.mode)) return true;
+    if (inspection && f.type !== "tree") throw new UnsupportedEntry();
+    return false;
+  });
+}
+
+export class UnsupportedEntry extends Error {}
+
+async function suggest(
+  get: (path: string) => Promise<unknown>,
+  branch: string,
+  actions: boolean,
+) {
+  const files = await repositoryFiles(get, branch);
   const paths = files.map((f) => f.path);
   const names = paths.filter((p) => manifest.test(p));
   const owners = ownership.find((p) => paths.includes(p));
@@ -160,6 +192,26 @@ async function suggest(
   };
 }
 
+export function connectionDefaults(
+  discovered: Pick<
+    Config,
+    | "repo"
+    | "githubId"
+    | "branch"
+    | "project"
+    | "deployment"
+    | "branchId"
+    | "bot"
+  >,
+) {
+  return settings.parse({
+    ...discovered,
+    components: [],
+    policyFiles: [],
+    timeoutMinutes: 45,
+  });
+}
+
 export async function connect(
   store: Store,
   repo: string,
@@ -169,26 +221,13 @@ export async function connect(
   github: Request,
   semgrep: ReturnType<typeof semgrepRequest>,
 ) {
-  const base = "repos/" + repository.parse(repo);
-  const get = (path: string) => github("GET", base + path);
-  const { id: githubId, default_branch: branch } = z
-    .object({
-      id: z.number().int().positive(),
-      full_name: z.literal(repo),
-      default_branch: z.string(),
-    })
-    .parse(await get(""));
+  const { githubId, branch, get } = await repositoryInfo(repo, github);
   const current = store.repository(repo);
   if (current?.githubId && current.githubId !== githubId)
     throw Error("Repository identity changed");
   const project = await findProject(deployment, repo, branch, semgrep);
   const discovered = { repo, githubId, branch, ...project, bot };
-  const defaults = settings.parse({
-    ...discovered,
-    components: [],
-    policyFiles: [],
-    timeoutMinutes: 45,
-  });
+  const defaults = connectionDefaults(discovered);
   const suggestions = await suggest(get, branch, actions);
   if (sensitive.test(JSON.stringify(suggestions)))
     throw Error("Unsafe repository metadata");
@@ -228,14 +267,7 @@ async function main(store: Store, [command, arg, repo, ...extra]: string[]) {
     );
   } else if (command === "connect") {
     const name = repository.parse(arg);
-    const env = readEnv();
-    const deployment =
-      process.env.SEMGREP_DEPLOYMENT_ID || env.SEMGREP_DEPLOYMENT_ID;
-    const token =
-      process.env.SEMGREP_API_TOKEN ||
-      env.SEMGREP_API_TOKEN ||
-      process.env.SEMGREP_APP_TOKEN ||
-      env.SEMGREP_APP_TOKEN;
+    const { deployment, api: token } = workerSettings();
     if (!deployment || !token) throw Error("Missing Semgrep settings");
     const app = await appFor(name);
     console.log(JSON.stringify({ missingPermissions: app.missing }));

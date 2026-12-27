@@ -6,15 +6,34 @@ The TypeScript worker uses Flue with MiniMax (default), OpenAI or Anthropic to p
 
 ## Quickstart
 
-With Node.js 24.14 or later, npm and Git installed, run these commands from the repository root.
+Install [Node.js 24.14 or later with npm](https://nodejs.org/en/download) and [Git](https://git-scm.com/downloads). In a trusted directory **outside the repository you want to inspect**, get the worker and build it once.
 
 ```sh
+git clone https://github.com/shaversj/semgrep-remediation-agent.git
+cd semgrep-remediation-agent
 npm ci
 npm run build
-npm test
 ```
 
-The tests replay all 16 scenarios offline with scripted responses. They require no Docker, API keys or target repository. You can also run the grouping example on its own.
+### Inspect a real repository
+
+Install [Docker](https://docs.docker.com/get-started/get-docker/) and start its daemon. Choose a small repository with regular UTF-8 files and a completed Semgrep Code scan on the latest default branch commit. [Binary files, symlinks and submodules are unsupported](docs/architecture.md#scope). If you’re upgrading a legacy worker, [back up and migrate](docs/setup.md#migrate-an-existing-worker) first.
+
+```sh
+npm run setup
+```
+
+Enter the exact GitHub `owner/repo`. The [guide](docs/setup.md#guided-inspection) checks your host and walks you through GitHub App and Semgrep access. Review the commit and rules, then type `yes` to run one local Semgrep Pro inspection. You’ll see counts for upstream issues, reproduced findings and skips. No model key is needed. Repairs and scheduling stay off.
+
+To add another repository, grant the same App access and run the guide again from this worker. It reuses your credentials, deployment when unambiguous, and cached rules. Each repository keeps its own settings.
+
+```sh
+npm run setup -- owner/another-repo
+```
+
+### Try the offline demo
+
+Run all 16 scripted scenarios and the rest of the test suite with `npm test`. No Docker, credentials or target repository are needed. To see just the grouping example, run
 
 ```sh
 npm test -- test/evals/runner.test.ts -t E06
@@ -31,11 +50,13 @@ E06 passes when the worker groups five vulnerable SQLite lookups into **one simu
 
 ## Connect repositories
 
-Follow the [setup guide](docs/setup.md#connect-a-repository) to install a GitHub App, configure Semgrep and prepare the local scanner. For an existing worker, [back up and migrate](docs/setup.md#migrate-an-existing-worker) first.
+For manual setup or to review component suggestions, follow [Connect a repository](docs/setup.md#connect-a-repository). Check the saved mode before running `npm start` because it can start repairs on an approved connection.
 
 ```sh
 npm run connect -- owner/repo
+npm run doctor -- owner/repo
 npm start -- owner/repo
+npm run status -- owner/repo
 ```
 
 Connection previews suggested components, commands, reviewers and draft checks. New connections pin GitHub’s repository ID and start in **inspect** with scheduling off. Review the [example configuration](docs/worker.example.json) and approve source access, providers and isolated checks before enabling repairs.
@@ -45,6 +66,8 @@ Connection previews suggested components, commands, reviewers and draft checks. 
 | `inspect` (default) | Reproduces findings locally | No | No |
 | `verify` | Generates and tests local fixes | Yes | No |
 | `publish` | Opens verified drafts and requests review | Yes | Yes |
+
+Run [`doctor` and `status`](docs/setup.md#check-readiness-and-progress) between worker runs. `doctor` checks local prerequisites and reads GitHub and Semgrep metadata for the saved mode. `status` works offline and shows pending repairs, blocked jobs, PR numbers and remaining attempts. Omit the repository name to check all connections. Neither command starts repairs or calls a model.
 
 `npm start` runs the sole repository once. With multiple repositories, pass a name as above or select a [matching configuration file](docs/setup.md#connect-a-repository). `npm run schedule` runs one [scheduled batch](docs/setup.md#rollout) and exits. It checks pending drafts first, then handles enabled repositories one at a time. A host timer supplies the five-minute cadence.
 

@@ -12,7 +12,22 @@ import { sensitive } from "./tools.js";
 const text = z.string().min(1);
 const id = z.string().regex(/^[\w-]+$/);
 const positive = z.number().int().positive();
-const attempts = z.number().int().min(0).max(3);
+export const maxAttempts = 3;
+const count = z.number().int().nonnegative();
+const inspection = z.strictObject({
+  githubId: positive,
+  deployment: id,
+  project: id,
+  branch: text,
+  branchId: id,
+  commit: z.string().regex(/^[a-f0-9]{40}$/),
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+  issues: count,
+  reproduced: count,
+  skipped: count,
+});
+export type Inspection = z.infer<typeof inspection>;
+const attempts = z.number().int().min(0).max(maxAttempts);
 const seedSchema = z.strictObject({
   repo: text,
   scan: id,
@@ -83,7 +98,7 @@ const jobSchema = seedSchema
   .refine(
     (j) =>
       (j.failedChecks ?? 0) <= j.attempts &&
-      !(j.phase === "queued" && j.attempts === 3),
+      !(j.phase === "queued" && j.attempts === maxAttempts),
   );
 
 export type Seed = z.infer<typeof seedSchema>;
@@ -102,7 +117,7 @@ function canCarry(job: Job, scope: ScanScope) {
     job.pr ||
     job.published ||
     job.dependsOn ||
-    job.attempts >= 3 ||
+    job.attempts >= maxAttempts ||
     job.scan === scope.scan ||
     job.policy !== scope.policy ||
     jobModel(job) !== scope.model
@@ -155,11 +170,18 @@ function atomic(db: DatabaseSync, fn: () => void) {
 
 export class Store {
   private db: DatabaseSync;
-  constructor(readonly dir = ".state") {
-    mkdirSync(dir, { mode: 0o700, recursive: true });
+  constructor(
+    readonly dir = ".state",
+    { readOnly = false } = {},
+  ) {
+    if (!readOnly) mkdirSync(dir, { mode: 0o700, recursive: true });
     const file = join(dir, "remediation.sqlite");
-    this.db = new DatabaseSync(file);
+    this.db = new DatabaseSync(file, { readOnly });
     try {
+      if (readOnly) {
+        this.db.exec("BEGIN");
+        return;
+      }
       chmodSync(file, 0o600);
       // Keep the same OS file lock across commits, including between repositories.
       this.db.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE");
@@ -170,6 +192,9 @@ export class Store {
         CREATE TABLE IF NOT EXISTS scans(
           repository_id TEXT NOT NULL, mode TEXT NOT NULL, id TEXT NOT NULL,
           skipped TEXT NOT NULL, PRIMARY KEY(repository_id,mode,id));
+        CREATE TABLE IF NOT EXISTS inspection_results(
+          repository_id TEXT NOT NULL, mode TEXT NOT NULL, id TEXT NOT NULL,
+          data TEXT NOT NULL, PRIMARY KEY(repository_id,mode,id));
         CREATE TABLE IF NOT EXISTS jobs(
           repository_id TEXT NOT NULL, mode TEXT NOT NULL, id TEXT NOT NULL,
           data TEXT NOT NULL, PRIMARY KEY(repository_id,mode,id));
@@ -198,6 +223,15 @@ export class Store {
       .all(Number(enabledOnly))
       .map((row) => String(row.id));
   }
+  sharedDeployment() {
+    const rows = this.db
+      .prepare(
+        "SELECT DISTINCT json_extract(settings,'$.deployment') AS deployment FROM repositories LIMIT 2",
+      )
+      .all();
+    if (rows.length === 1 && typeof rows[0].deployment === "string")
+      return rows[0].deployment;
+  }
   repository(repo: string): Config | undefined {
     const row = this.db
       .prepare(
@@ -210,6 +244,46 @@ export class Store {
       repo,
       mode: row.mode,
       scheduled: row.scheduled === 1,
+    });
+  }
+  status(c: Config) {
+    const { repo } = c;
+    return modes.flatMap((mode) => {
+      const active = mode === c.mode;
+      const jobs = this.ledger({ repo, mode })
+        .jobs()
+        .flatMap((raw) => {
+          const job = jobSchema.parse(raw);
+          if (job.repo !== repo || sensitive.test(job.id))
+            throw Error("Invalid job identity");
+          const { id, phase, attempts, pr } = job;
+          if (phase === "verified" || phase === "review") return [];
+          return [
+            { id, phase, attempts, remaining: maxAttempts - attempts, pr },
+          ];
+        });
+      // Changing mode can leave an outstanding draft or retry in the old ledger.
+      if (!active && !jobs.length) return [];
+      const scans = this.db
+        .prepare(
+          "SELECT count(*) AS n FROM scans WHERE repository_id=? AND mode=?",
+        )
+        .get(repo, mode)!.n;
+      const blocked = jobs.filter((j) => j.phase === "blocked").length;
+      const exhausted = jobs.filter((j) => j.phase === "exhausted").length;
+      return [
+        {
+          repo,
+          mode,
+          active,
+          scheduled: active && c.scheduled,
+          scans,
+          pending: jobs.length - blocked - exhausted,
+          blocked,
+          exhausted,
+          jobs,
+        },
+      ];
     });
   }
   configure(config: Config) {
@@ -384,6 +458,22 @@ export class Ledger {
       .get(...this.scope, id);
     return row && JSON.parse(String(row.skipped));
   }
+  inspection(id: string): Inspection | undefined {
+    if (
+      !this.db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inspection_results'",
+        )
+        .get()
+    )
+      return;
+    const row = this.db
+      .prepare(
+        "SELECT data FROM inspection_results WHERE repository_id=? AND mode=? AND id=?",
+      )
+      .get(...this.scope, id);
+    return row && inspection.parse(JSON.parse(String(row.data)));
+  }
   seen(id: string) {
     return !!this.db
       .prepare("SELECT 1 FROM scans WHERE repository_id=? AND mode=? AND id=?")
@@ -447,9 +537,9 @@ export class Ledger {
     seeds: Seed[],
     skipped: Skipped[] = [],
     historical: string[] = [],
-    status: "complete" | "partial" = "complete",
+    status: "complete" | "partial" | Inspection = "complete",
   ) {
-    if (this.seen(scan)) return;
+    if (this.seen(scan)) return false;
     atomic(this.db, () => {
       const owners = this.owners();
       const added = new Set<string>();
@@ -533,6 +623,18 @@ export class Ledger {
       this.db
         .prepare("INSERT INTO scans VALUES(?,?,?,?)")
         .run(...this.scope, scan, JSON.stringify(skipped));
+      if (typeof status === "object") {
+        if (
+          this.scope[1] !== "inspect" ||
+          seeds.length ||
+          status.skipped !== skipped.length
+        )
+          throw Error("Invalid inspection result");
+        this.db
+          .prepare("INSERT INTO inspection_results VALUES(?,?,?,?)")
+          .run(...this.scope, scan, JSON.stringify(inspection.parse(status)));
+      }
     });
+    return status !== "partial";
   }
 }

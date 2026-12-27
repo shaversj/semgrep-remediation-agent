@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Archive } from "./archive.js";
 import type { Tree } from "./container.js";
 import { remaining, RepositoryTimeout } from "./deadline.js";
+import { maxAttempts } from "./state.js";
 import type { Ledger, Job } from "./state.js";
 import type { Proposal } from "./tools.js";
 import { Abstention, ModelDeliveryError, edit, safeFailure } from "./tools.js";
@@ -36,7 +37,7 @@ function failed(ledger: Ledger, j: Job, problem: Verification) {
   j.failedChecks = (j.failedChecks ?? 0) + 1;
   j.feedback = feedback(j.targets);
   j.last = problem.reason;
-  j.phase = j.attempts >= 3 ? "exhausted" : "queued";
+  j.phase = j.attempts >= maxAttempts ? "exhausted" : "queued";
   if (j.attempts === 2 && j.failedChecks === 2) {
     const paths = [...new Set(j.targets.map((h) => h.path))];
     const separate = problem.unresolved?.length
@@ -137,7 +138,7 @@ export async function drive(ledger: Ledger, api: Services, pass?: Pass) {
             : api.testRoots;
         const allowed = job.targets.map((t) => t.path);
         if (job.phase === "queued" || job.phase === "generating") {
-          if (job.attempts >= 3) {
+          if (job.attempts >= maxAttempts) {
             job.last =
               job.phase === "generating"
                 ? "Interrupted generation"
@@ -193,7 +194,7 @@ export async function drive(ledger: Ledger, api: Services, pass?: Pass) {
           const result = await api.verify(job, tree);
           if (!result.ok) {
             failed(ledger, job, result);
-            if (job.attempts >= 3) break;
+            if (job.attempts >= maxAttempts) break;
             continue;
           }
           job.last = "Semgrep, build and tests passed";
@@ -208,7 +209,7 @@ export async function drive(ledger: Ledger, api: Services, pass?: Pass) {
             ok: false,
             reason: "Required draft CI failed",
           });
-          if (job.attempts >= 3 || pass === "drafts") break;
+          if (job.attempts >= maxAttempts || pass === "drafts") break;
           continue;
         }
         job.phase = status;

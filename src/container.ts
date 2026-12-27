@@ -30,7 +30,7 @@ export const nodeImage =
   "node@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530";
 export const semgrepImage =
   "semgrep/semgrep@sha256:b68f9b68483955b85042dac7b4533757779625a02dcf91e470da4c2df1b430be";
-const hostEnv = {
+export const hostEnv = {
   PATH: process.env.PATH,
   HOME: process.env.HOME,
   DOCKER_HOST: process.env.DOCKER_HOST,

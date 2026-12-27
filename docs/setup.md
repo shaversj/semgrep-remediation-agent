@@ -2,9 +2,53 @@
 
 Use a trusted worker directory outside the repository being repaired. A repository administrator configures the pilot once. Developers only review the resulting PRs.
 
+## Guided inspection
+
+Start with the [quickstart](../README.md#quickstart). Run `npm run setup` in an interactive terminal on the trusted worker. Use GitHub’s exact `owner/repo` spelling. The guide checks the environment, GitHub access and Semgrep access before asking for confirmation. Scanner preparation and one local inspection follow only after you type `yes`.
+
+Reuse credentials already supplied by the worker environment or its private `.env`. Nonempty environment values take precedence. If you need a file, create it in the worker root with private permissions, then edit it locally. Keep secrets out of command arguments, prompts, configuration JSON and Git.
+
+```sh
+umask 077
+touch .env
+chmod 600 .env
+```
+
+### GitHub access
+
+1. Reuse your GitHub App or [register one](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) in the owner’s **Settings → Developer settings → GitHub Apps**. Choose a name and homepage, restrict installation to the intended owner and disable webhooks for a new worker App. The worker polls.
+2. Grant **Contents read** to fetch the tree and source. [Install the App](https://docs.github.com/en/apps/using-github-apps/installing-your-own-github-app) on the selected repository or ask the installation owner to add it to the existing selection. Setup requests read access for that repository alone.
+3. Set `GH_APP_ID` to the numeric App ID shown in the App’s settings. Reuse the signing key or [generate a private key](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps) there. Keep the PEM outside both checkouts in a regular file owned by the worker account with mode `600`. Set `GH_APP_PRIVATE_KEY_PATH` to its absolute path.
+
+### Semgrep access
+
+1. Ask the deployment owner for the numeric deployment ID from Semgrep Settings. Set `SEMGREP_DEPLOYMENT_ID` when needed. Without it, setup uses the saved repository’s deployment or the single deployment shared by all connections. If several deployments exist, select one explicitly for a new repository.
+2. In **Settings → Tokens**, obtain a [token](https://docs.semgrep.dev/deployment/tokens) authorized for Semgrep Pro and authenticated rule downloads. Set `SEMGREP_APP_TOKEN`. The worker also needs Web API reads for projects, branches, scans and findings. Set `SEMGREP_API_TOKEN` only when those reads require a separate credential.
+3. Confirm that one active Semgrep project matches the GitHub repository and that its primary branch matches GitHub’s default branch. Run a Semgrep Code scan on the latest commit if needed. Wait for completion, then rerun setup.
+
+### Review the inspection
+
+Check the branch, commit, scan, detected languages and common and language packs. Supply any additional required policies as comma-separated paths relative to the trusted worker root. Check your CI policy because language detection cannot identify every custom rule. Saved policy files are included automatically. Additional files apply to this run only. **Supply them again on retry** or [configure them permanently](#connect-a-repository) for future runs.
+
+Type `yes` to save a new unscheduled `inspect` connection, prepare the pinned Docker image and missing packs in `.state/pro-rules/`, and run the full inspection. Any other answer stops before preparation. A failed run may leave the new connection and valid downloads available to reuse. Restore damaged pins from a trusted copy and resolve conflicting rule definitions before retrying.
+
+**Inspection saved** shows the commit, scan and rule digest. The totals count primary-branch issues read during inspection, findings uniquely reproduced locally for that scan and actual skips. Zero is a valid result. Repairs stay disabled. Review [rollout](#rollout) separately before enabling them.
+
+Rerun the same command after an interruption. If the worker is busy, wait for it to finish. A **Previous inspection** reports saved evidence. If the policy changed, supply the original files to recover that result or run a new Code scan for the new policy. Older history without a verified result also requires a new scan. For a scheduled, unpinned or repair-enabled connection, review its settings with `npm run configure -- --show owner/repo`. Setup leaves them untouched.
+
+### Add another repository
+
+Add the repository to the App installation and check its Semgrep project. From the same worker directory, run
+
+```sh
+npm run setup -- owner/another-repo
+```
+
+Keep the existing credentials and cached packs. Setup checks access again, pins the new repository’s ID and discovers its own project and branch. It never copies another repository’s components, custom policies, approvals or schedule. Use `npm run status` to list the connections.
+
 ## Local prerequisites
 
-Use Node 24.14 or later, npm, Git and Docker. Run the commands from this project root.
+For manual setup, live evaluations or repair verification, use Node 24.14 or later, npm, Git and Docker. Run the commands from this project root.
 
 ```sh
 npm ci
@@ -86,7 +130,9 @@ Install a GitHub App on the approved repositories. Keep its private key in an ow
 
 ```sh
 npm run connect -- owner/repo
+npm run doctor -- owner/repo
 npm start -- owner/repo
+npm run status -- owner/repo
 ```
 
 Use GitHub’s exact repository spelling. Connection prints missing permissions by mode and matches one [active Semgrep project](https://docs.semgrep.dev/api-reference/v2/projectsservice/list-projects) and its [primary branch](https://docs.semgrep.dev/api-reference/v2/projectsservice/get-branch) to GitHub’s default branch. It previews supported languages, roots, owners, individual reviewers, commands and draft jobs without running repository code. Review `unresolvedWorkflows` and check manual, matrix and reusable jobs separately. An empty suggestion list does not establish that draft checks are unnecessary. Only the identity and safe defaults are saved for new repositories. Reconnect to compare the saved settings with current suggestions. The command leaves existing settings intact. New connections pin `githubId`. Keep this ID when editing settings. A replacement repository with the same name cannot use that connection.
@@ -107,13 +153,30 @@ Applying a file replaces that repository’s settings. Future runs use SQLite. `
 - Set disjoint component roots, owners, individual reviewers, test directories and build and test commands as argument arrays. Each check starts in a clean, network-disabled container. Pin an image containing the toolchain and offline dependencies. Provide exact output lines that prove tests ran. Check timeouts are milliseconds.
 - `timeoutMinutes` limits draft CI and recovery waits. `runMinutes` limits active work per repository across both passes of one invocation, defaulting to 30 minutes. Allow time for scans, model requests and verification. A repository timeout leaves committed work for the next invocation, including any completed diagnosis groups for an unfinished scan.
 
+## Check readiness and progress
+
+After connecting or migrating, run either command with an exact repository name. Omit the name to include all connections, even those with scheduling off. Use `--silent` to get a JSON array on stdout.
+
+```sh
+npm run --silent doctor -- owner/repo
+npm run --silent status
+```
+
+Both commands read saved SQLite settings. They never import a file, create worker state or start a repair. If a worker holds the exclusive lock, retry between runs. Invalid arguments, an unknown repository or unreadable state cause a nonzero exit.
+
+**Doctor** reports `ready` and `issues` for the active mode. It checks Git, Docker, pinned local images, approvals, provider selection and key presence where required. It checks GitHub App grants, bot identity, repository and default branch using Contents read access. It uses the file list to validate pinned language packs, common packs and configured policy files. It also checks Semgrep API access and the saved project and primary branch.
+
+Doctor requests no write token, even for `publish`. It does not pull images, execute checks, run a scanner, call a model or test a GitHub write. A passing result still requires a pilot to confirm actual access to the scanner and model. Missing connections or any failed check give a nonzero exit.
+
+**Status** needs no credentials or network. Each repository shows its active mode, scheduling flag, scan count and separate totals for pending, blocked and exhausted jobs. Inactive modes with outstanding jobs appear in separate rows with `active: false`. Each job shows its ID, phase, PR number when present, attempts used and remaining budget. A blocked job can have attempts left without being eligible to retry. Verified fixes and jobs handed off for review are omitted. An empty registry returns `[]`. Blocked or exhausted jobs alone do not cause a command failure.
+
 ## Rollout
 
-1. Start with one repository in `inspect`. Run `npm start` and reconcile the latest completed scan, including skipped IDs in `scans`. No source goes to a model. Keep `scheduled` false.
+1. Start with one repository in `inspect`. Use the [guided inspection](#guided-inspection) or run `npm start -- owner/repo` on a prepared inspection connection. Reconcile the latest completed scan, including skipped IDs in `scans`. No source goes to a model. Keep `scheduled` false.
 2. Approve the source boundary and [providers](#choose-a-model), verify the offline checks and set `sourceApproved` and `checksApproved` to true. Apply `verify` and confirm local fixes. Each mode has independent history.
 3. Test `publish` only in an authorized pilot. Isolate push and PR workflows from secrets and write permissions, protect the base through handoff and restrict writes to the worker branch. Confirm `isolatedCI` and `protectedHandoff` after testing those controls. Check the App bot login and each individual reviewer.
 4. Set `draftChecks` to every required Actions job by check App ID, workflow ID, PR event and exact job name. An explicit empty array authorizes immediate review where no draft checks are required. Missing, skipped or ambiguous evidence cannot authorize promotion. Confirm failed CI, a blocked repair, and exactly one review request across a restart. Stop at human review.
-5. When authorized, apply `scheduled: true` for one pilot and have a trusted host timer invoke `npm run schedule` from this directory every five minutes. This command runs one batch and exits. It checks outstanding drafts across enabled rows before any new generation. Manual runs, setup and batches share one exclusive lock. Avoid overlapping invocations. Monitor nonzero exits, blocked jobs and deadlines. Add a second repository only after validating recovery.
+5. When authorized, apply `scheduled: true` for one pilot and have a trusted host timer invoke `npm run schedule` from this directory every five minutes. This command runs one batch and exits. It checks outstanding drafts across enabled rows before any new generation. Manual runs, setup and batches share one exclusive lock. Avoid overlapping invocations. Monitor nonzero exits, blocked jobs and deadlines. Enable scheduling for another repository only after validating recovery.
 6. Pause a repository by applying `scheduled: false` to its current settings. To stop all automation, disable the timer and revoke App access. Preserve the private database, reports and Git objects.
 
 ## When a model request fails

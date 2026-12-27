@@ -212,7 +212,7 @@ function scanFixture({
   });
   vi.spyOn(rules, "snapshot").mockReturnValue({
     ...rules.selectPacks([target.path]),
-    digest: "pinned",
+    digest: "b".repeat(64),
     rules: [
       {
         id: target.rule,
@@ -401,8 +401,19 @@ it("requires a newly reproduced scan before resuming a transient proposal with t
   }
 });
 it("keeps inspect free of model and publication calls", async () => {
-  const { ask, scan, publish } = scanFixture({ mode: "inspect" });
+  const { ask, scan, publish, c, base } = scanFixture({ mode: "inspect" });
   await run();
+  const ledger = openLedger(c);
+  try {
+    expect(ledger.inspection("8")).toMatchObject({
+      commit: base,
+      issues: 2,
+      reproduced: 1,
+      skipped: 1,
+    });
+  } finally {
+    ledger.close();
+  }
   expect(scan).toHaveBeenCalledOnce();
   expect(ask).not.toHaveBeenCalled();
   expect(publish).not.toHaveBeenCalled();

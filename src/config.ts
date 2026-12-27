@@ -87,32 +87,44 @@ export function readConfig(
 ) {
   return settings.parse(JSON.parse(readFileSync(path, "utf8")));
 }
-export function appFor(repo: string, githubId?: number) {
-  const env = readEnv();
+export function workerSettings(env = readEnv()) {
   const id = process.env.GH_APP_ID || env.GH_APP_ID;
   const path =
     process.env.GH_APP_PRIVATE_KEY_PATH || env.GH_APP_PRIVATE_KEY_PATH;
+  const token = process.env.SEMGREP_APP_TOKEN || env.SEMGREP_APP_TOKEN;
+  const api = process.env.SEMGREP_API_TOKEN || env.SEMGREP_API_TOKEN || token;
+  const deployment =
+    process.env.SEMGREP_DEPLOYMENT_ID || env.SEMGREP_DEPLOYMENT_ID;
+  return { id, path, token, api, deployment };
+}
+export function appFor(
+  repo: string,
+  githubId?: number,
+  { id, path } = workerSettings(),
+) {
   if (!id || !path) throw Error("Missing GitHub App settings");
   return githubApp(repo, id, readFileSync(path, "utf8"), githubId);
 }
+// Only fixed setup messages are safe to include in doctor output.
+export class ConfigurationError extends Error {}
 export function approvals(config: Config) {
   if (config.mode !== "inspect") {
-    if (!config.sourceApproved) throw Error("Source processing unavailable");
+    if (!config.sourceApproved)
+      throw new ConfigurationError("Source processing unavailable");
     if (!config.checksApproved || !config.components.length)
-      throw Error("Checks not approved");
+      throw new ConfigurationError("Checks not approved");
   }
   if (
     config.mode === "publish" &&
     (!config.isolatedCI || !config.protectedHandoff || !config.draftChecks)
   )
-    throw Error("Publishing unavailable");
+    throw new ConfigurationError("Publishing unavailable");
 }
 export function load(config = readConfig(), protectedValues: string[] = []) {
   approvals(config);
   const env = readEnv();
-  const token = process.env.SEMGREP_APP_TOKEN || env.SEMGREP_APP_TOKEN;
-  const api = process.env.SEMGREP_API_TOKEN || env.SEMGREP_API_TOKEN || token;
-  if (!token || !api) throw Error("Missing read credentials");
+  const { token, api } = workerSettings(env);
+  if (!token || !api) throw new ConfigurationError("Missing SEMGREP_APP_TOKEN");
   protectedValues.push(token, api);
   const model =
     config.mode === "inspect"
