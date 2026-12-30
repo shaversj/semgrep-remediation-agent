@@ -146,7 +146,12 @@ it("shows remaining budgets by repository and mode without credentials or journa
     exhausted: 1,
     jobs: [
       { id: "one", phase: "waiting", pr: 7, attempts: 2, remaining: 1 },
-      { id: "two", phase: "exhausted", remaining: 0 },
+      {
+        id: "two",
+        phase: "exhausted",
+        remaining: 0,
+        guidance: { recovery: "manual" },
+      },
     ],
   });
   expect(rows.find((r: config.Config) => r.mode === "verify")).toMatchObject({
@@ -154,17 +159,137 @@ it("shows remaining budgets by repository and mode without credentials or journa
     scheduled: false,
     pending: 0,
     blocked: 1,
-    jobs: [{ id: "one", attempts: 1, remaining: 2 }],
+    jobs: [
+      {
+        id: "one",
+        attempts: 1,
+        remaining: 2,
+        guidance: { recovery: "unknown" },
+      },
+    ],
   });
   expect(JSON.stringify(rows)).not.toMatch(
     /private|handoff|diagnosis|checks|reviewer/,
   );
+  expect(await run(["status", publish.repo, "--scan", "s"])).toBe(true);
+  const inactive = output().find((row: config.Config) => row.mode === "verify");
+  expect(inactive).not.toHaveProperty("scan");
   expect(await run(["status", other.repo])).toBe(true);
   expect(output()).toHaveLength(1);
   expect(config.appFor).not.toHaveBeenCalled();
   expect(command).not.toHaveBeenCalled();
   expect(http).not.toHaveBeenCalled();
   expect(statSync(db).ctimeMs).toBe(before.ctimeMs);
+});
+it("explains only the requested scan in the active mode and hides untrusted reasons", async () => {
+  const { output, command } = fixture();
+  const other = { ...publish, repo: "other/service" };
+  register(publish, other);
+  const store = new Store();
+  try {
+    for (const c of [other, { ...publish, mode: "inspect" as const }])
+      store
+        .ledger(c)
+        .ingest("8", [], [{ id: "other", reason: "Already recorded" }]);
+    const ledger = store.ledger(publish);
+    ledger.ingest(
+      "8",
+      [],
+      [
+        { id: "142", reason: "Scan association unavailable" },
+        { id: "143", reason: "Diagnosis declined (already_protected)" },
+        { id: "144", reason: "private provider message" },
+        { id: "145", reason: "Already recorded" },
+        { id: "146", reason: "Missing tool decision" },
+        { id: "147", reason: "constructor" },
+      ],
+      ["old"],
+    );
+    ledger.ingest("9", [], [{ id: "scan:9", reason: "Stale base" }]);
+  } finally {
+    store.close();
+  }
+  const before = statSync(db);
+  const http = vi.fn();
+  vi.stubGlobal("fetch", http);
+  vi.spyOn(config, "load").mockImplementation(() => {
+    throw Error("credentials");
+  });
+  const status = ["status", publish.repo];
+  expect(await run(status)).toBe(true);
+  expect(output()[0]).not.toHaveProperty("scan");
+  expect(await run([...status, "--scan", "8"])).toBe(true);
+  expect(output()).toMatchObject([
+    {
+      mode: "publish",
+      scan: {
+        id: "8",
+        skipped: [
+          {
+            id: "142",
+            reason: "Scan association unavailable",
+            reconsideration: "new-scan",
+            next: expect.stringMatching(/commit/),
+          },
+          { id: "143", reason: "Diagnosis declined (already_protected)" },
+          { id: "144", reason: "Unknown", reconsideration: "unknown" },
+          { id: "145", reconsideration: "existing-job" },
+          {
+            id: "146",
+            reason: "Missing tool decision",
+            reconsideration: "new-scan",
+          },
+          { id: "147", reason: "Unknown", reconsideration: "unknown" },
+        ],
+      },
+    },
+  ]);
+  expect(JSON.stringify(output())).not.toMatch(/private|other/);
+  expect(await run([...status, "--scan", "9"])).toBe(true);
+  expect(output()[0].scan).toMatchObject({
+    skipped: [],
+    warning: expect.stringMatching(/stale/i),
+  });
+  expect(await run([...status, "--scan", "old"])).toBe(true);
+  expect(output()[0].scan).toMatchObject({
+    skipped: [],
+    warning: expect.stringMatching(/does not confirm inspection/i),
+  });
+  expect(await run([...status, "--scan", "missing"])).toBe(false);
+  expect(config.load).not.toHaveBeenCalled();
+  expect(command).not.toHaveBeenCalled();
+  expect(http).not.toHaveBeenCalled();
+  expect(statSync(db).ctimeMs).toBe(before.ctimeMs);
+});
+it("rejects malformed scan options and unsafe stored identifiers", async () => {
+  const { output, errors } = fixture();
+  register(publish);
+  const store = new Store();
+  try {
+    store
+      .ledger(publish)
+      .ingest("8", [], [{ id: "private/path", reason: "Already recorded" }]);
+  } finally {
+    store.close();
+  }
+  for (const [index, args] of [
+    ["doctor", publish.repo, "--scan", "8"],
+    ["status", "--scan", "8"],
+    ["status", publish.repo, "--scan"],
+    ["status", publish.repo, "--scan", "private/path"],
+    ["status", publish.repo, "--scan", "8", "extra"],
+  ].entries()) {
+    expect(await run(args)).toBe(false);
+    expect(errors).toHaveBeenNthCalledWith(
+      index + 1,
+      expect.stringMatching(/^Usage:/),
+    );
+  }
+  expect(await run(["status", publish.repo, "--scan", "8"])).toBe(false);
+  expect(output()[0].issues).toEqual(["Invalid saved settings, jobs or scan"]);
+  expect(JSON.stringify([output(), errors.mock.calls])).not.toContain(
+    "private",
+  );
 });
 it("fails safely for bad arguments, unknown repositories and a busy store", async () => {
   const { errors, command } = fixture();

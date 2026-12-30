@@ -10,7 +10,11 @@ The launcher signs GitHub App requests on the trusted host. `src/github.ts` reso
 
 ## Operator commands
 
-`src/operator.ts` opens the existing registry read-only for a consistent snapshot. `status` projects job IDs, phases, attempts and PR numbers by repository and mode. It never prints job payloads or reads credentials. `doctor` releases the database before checking local tools and remote metadata. It uses the worker’s configuration and approval checks, the connection’s project and tree lookups and the same rule validation as a scan. It checks grants for the active mode but requests only a Contents read token. Neither command advances the workflow.
+`src/operator.ts` opens the existing registry read-only for a consistent snapshot. `status` shows job IDs, phases, attempts and PR numbers by repository and mode. Blocked and exhausted jobs include guidance based on the same saved conditions that intake uses for [recovery](#recovery). Only the worker can check eligibility against a fresh scan.
+
+With [`--scan`](setup.md#check-readiness-and-progress), `status` reads the selected scan’s existing skip records in the active mode. It validates identifiers, separates stale scan markers from findings and maps known reasons to fixed advice. Unrecognized text stays private. The command never prints job payloads or reads credentials.
+
+`doctor` releases the database before checking local tools and remote metadata. It uses the worker’s configuration and approval checks, the connection’s project and tree lookups and the same rule validation as a scan. It checks grants for the active mode but requests only a Contents read token. Neither command advances the workflow.
 
 ## Guided inspection
 

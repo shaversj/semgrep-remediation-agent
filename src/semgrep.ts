@@ -93,8 +93,8 @@ export function match(hits: Hit[], target: Target) {
       h.path === target.path &&
       h.line === target.line,
   );
-  if (same.length !== 1)
-    throw Error("Finding could not be reproduced uniquely");
+  if (!same.length) throw Error("Finding not reproduced");
+  if (same.length > 1) throw Error("Ambiguous occurrence");
   return same[0];
 }
 export function compare(before: Hit[], targets: Hit[], after: Hit[]) {

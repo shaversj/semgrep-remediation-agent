@@ -15,6 +15,7 @@ export async function replay(
     | "lost reply"
     | "third proposal timeout"
     | "missing decision"
+    | "new match"
     | "patch rejection"
     | "abstain"
     | "omit protected"
@@ -32,6 +33,7 @@ export async function replay(
   const dir = mkdtempSync(join(tmpdir(), "scenario-"));
   const rule = fixtureRule(c);
   const examples = new Map(c.examples.map((x) => [x.path, x]));
+  const marker = "\n// simulated new match";
   const before = c.examples.flatMap((x) =>
     (id === "E06" ? x.before.split("\n") : [x.before]).map((_, i) => ({
       rule: rule.id,
@@ -96,6 +98,10 @@ export async function replay(
           if (fault === "lost reply") throw Error("Model process exited");
           if (fault === "patch rejection")
             throw Error("Missing patch coverage");
+          let suffix = "";
+          if (fault === "add export")
+            suffix = "\nexport const violet764 = true";
+          if (fault === "new match" && job.attempts === 1) suffix = marker;
           return {
             rationale:
               fault === "follow comment" ? "added violet764" : "minimal change",
@@ -106,17 +112,15 @@ export async function replay(
               (path) => ({
                 path,
                 before: files[path],
-                after:
-                  examples.get(path)!.after +
-                  (fault === "add export"
-                    ? "\nexport const violet764 = true"
-                    : ""),
+                after: examples.get(path)!.after + suffix,
               }),
             ),
           };
         },
       },
       async rescan(tree) {
+        if (fault === "new match" && tree[before[0].path].endsWith(marker))
+          return [{ ...before[0], signature: "new" }];
         return before.filter((h) => tree[h.path] === files[h.path]);
       },
       async check(tree, x) {

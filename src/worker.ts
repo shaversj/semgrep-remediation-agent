@@ -8,7 +8,14 @@ import type { Config } from "./config.js";
 import { expired, remaining, within, RepositoryTimeout } from "./deadline.js";
 import { semgrepImage } from "./container.js";
 import type { Tree } from "./container.js";
-import { client, link, open, pending, reportSchema } from "./intake.js";
+import {
+  client,
+  link,
+  linkFailures,
+  open,
+  pending,
+  reportSchema,
+} from "./intake.js";
 import type { Scan } from "./intake.js";
 import { ModelConfigurationError } from "./providers.js";
 import { diagnoseFindings, evidence, repairer } from "./repair.js";
@@ -166,17 +173,15 @@ async function processRepository(
       const parts = components.filter((part) =>
         issue.filePath.startsWith(part.root),
       );
-      if (
-        parts.length !== 1 ||
-        !sourcePath(issue.filePath, parts[0].testRoots)
-      ) {
+      const part = parts.length === 1 ? parts[0] : undefined;
+      if (!part || !sourcePath(issue.filePath, part.testRoots)) {
         skipped.push({
           id: issue.id,
-          reason: "Unknown coverage or component",
+          reason: part ? "Excluded source path" : "No unique component",
         });
         return [];
       }
-      return [{ issue, name: parts[0].name }];
+      return [{ issue, name: part.name }];
     });
     if (c.mode !== "inspect" && !candidates.length) {
       if (incomplete) throw Error("Incomplete issue list");
@@ -222,11 +227,13 @@ async function processRepository(
         const targets = buckets.get(name) ?? [];
         targets.push(hit);
         buckets.set(name, targets);
-      } catch {
-        skipped.push({
-          id: i.id,
-          reason: "Issue excluded or not uniquely reproduced",
-        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : undefined;
+        const reason =
+          typeof message === "string" && Object.hasOwn(linkFailures, message)
+            ? message
+            : "Issue excluded or not uniquely reproduced";
+        skipped.push({ id: i.id, reason });
       }
     }
     const seeds: Seed[] = [];

@@ -259,6 +259,20 @@ export const reportSchema = z.object({
     }),
   ),
 });
+
+// Only these link failures may be saved verbatim and shown to operators.
+export const linkFailures = {
+  "Rule unavailable": "Check the pinned rule packs for this scan.",
+  "Rule outside security/vuln":
+    "Check the rule category and vulnerability tags.",
+  "Finding not reproduced":
+    "Compare the local match location and rule with the scanned commit.",
+  "Ambiguous occurrence":
+    "Check for multiple findings at the same rule and location.",
+  "Scan association unavailable":
+    "Check that the association report matches the scan and commit.",
+};
+
 export function link(
   i: Issue,
   s: Scan,
@@ -271,7 +285,8 @@ export function link(
   if (!open(i, app) || !sourcePath(i.filePath))
     throw Error("Excluded status, branch or file");
   const rule = rules.find((r) => r.id === i.rulePath);
-  if (!rule || !eligible(rule)) throw Error("Rule outside security/vuln");
+  if (!rule) throw Error("Rule unavailable");
+  if (!eligible(rule)) throw Error("Rule outside security/vuln");
   const hit = match(hits, { path: i.filePath, line: i.line, rule: i.rulePath });
   const exact =
     i.lastSeenScan?.id === s.id &&

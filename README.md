@@ -67,7 +67,9 @@ Connection previews suggested components, commands, reviewers and draft checks. 
 | `verify` | Generates and tests local fixes | Yes | No |
 | `publish` | Opens verified drafts and requests review | Yes | Yes |
 
-Run [`doctor` and `status`](docs/setup.md#check-readiness-and-progress) between worker runs. `doctor` checks local prerequisites and reads GitHub and Semgrep metadata for the saved mode. `status` works offline and shows pending repairs, blocked jobs, PR numbers and remaining attempts. Omit the repository name to check all connections. Neither command starts repairs or calls a model.
+Run [`doctor` and `status`](docs/setup.md#check-readiness-and-progress) between worker runs. `doctor` checks local prerequisites and reads GitHub and Semgrep metadata for the saved mode. `status` works offline and shows pending repairs, PR numbers, remaining attempts and guidance for blocked or exhausted jobs. Omit the repository name to check all connections. Neither command starts repairs or calls a model.
+
+To see why the worker skipped findings, run `npm run --silent status -- owner/repo --scan 142`. Replace `142` with a Semgrep scan ID recorded in the repository’s active mode.
 
 `npm start` runs the sole repository once. With multiple repositories, pass a name as above or select a [matching configuration file](docs/setup.md#connect-a-repository). `npm run schedule` runs one [scheduled batch](docs/setup.md#rollout) and exits. It checks pending drafts first, then handles enabled repositories one at a time. A host timer supplies the five-minute cadence.
 

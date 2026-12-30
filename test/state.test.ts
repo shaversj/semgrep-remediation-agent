@@ -51,6 +51,83 @@ function fixture() {
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+it("reports conditional recovery only when the saved job permits a new scan", () => {
+  const store = new Store(fixture());
+  try {
+    const c = { ...config, mode: "verify" as const };
+    const ledger = store.ledger(c);
+    const transient: Job = {
+      ...job,
+      phase: "blocked",
+      pr: undefined,
+      intent: undefined,
+      policy: "p",
+      delivery: "transient",
+      failureStage: "propose",
+      last: "Model temporarily unavailable",
+    };
+    const next = { ...transient, scan: "later", model: "minimax/MiniMax-M4" };
+    for (const [change, recovery] of [
+      [{}, "conditional"],
+      [{ delivery: undefined }, "unknown"],
+      [{ policy: undefined }, "unknown"],
+      [{ delivery: undefined, last: "Model timed out" }, "manual"],
+      [
+        { pr: 31, last: "Draft handoff blocked", delivery: undefined },
+        "manual",
+      ],
+      [{ dependsOn: "parent" }, "manual"],
+      [{ attempts: 3 }, "manual"],
+    ] as const) {
+      ledger.save({ ...transient, ...change });
+      const [row] = store.status(c);
+      expect(row.jobs[0]).toMatchObject({
+        guidance: { recovery, next: expect.any(String) },
+      });
+      expect(ledger.owned(next).resume.has("issue")).toBe(
+        recovery === "conditional",
+      );
+    }
+    ledger.save({
+      ...transient,
+      attempts: 3,
+      pr: 31,
+      delivery: undefined,
+      last: "Model timed out",
+    });
+    expect(store.status(c)[0].jobs[0]).toMatchObject({
+      remaining: 0,
+      guidance: {
+        recovery: "manual",
+        reason: "Model timed out",
+        next: expect.stringMatching(/charged/),
+      },
+    });
+    ledger.save(transient);
+    expect(ledger.owned({ ...next, model: "other" }).resume.size).toBe(0);
+    expect(store.status(c)[0].jobs[0]).toMatchObject({
+      guidance: { next: expect.stringMatching(/same model/) },
+    });
+    ledger.save({
+      ...transient,
+      delivery: undefined,
+      failureStage: undefined,
+      last: "Stale base, issue or policy",
+    });
+    expect(ledger.owned(next).held.has("issue")).toBe(true);
+    expect(ledger.owned({ ...next, base: "newer" }).held.has("issue")).toBe(
+      false,
+    );
+    expect(store.status(c)[0].jobs[0]).toMatchObject({
+      guidance: {
+        recovery: "conditional",
+        next: expect.stringMatching(/newer commit/),
+      },
+    });
+  } finally {
+    store.close();
+  }
+});
 it("scopes identical IDs and atomic job history in one private locked database", () => {
   const dir = fixture();
   const store = new Store(dir);

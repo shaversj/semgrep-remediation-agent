@@ -7,7 +7,7 @@ import { z } from "zod";
 import { approvals, settings } from "./config.js";
 import type { Config } from "./config.js";
 import { digest } from "./rules.js";
-import { sensitive } from "./tools.js";
+import { safeFailure, sensitive } from "./tools.js";
 
 const text = z.string().min(1);
 const id = z.string().regex(/^[\w-]+$/);
@@ -103,7 +103,10 @@ const jobSchema = seedSchema
 
 export type Seed = z.infer<typeof seedSchema>;
 export type Job = z.infer<typeof jobSchema>;
-export type Skipped = { id: string; reason: string };
+const skippedRecords = z.array(
+  z.strictObject({ id: z.string(), reason: z.string() }),
+);
+export type Skipped = z.infer<typeof skippedRecords>[number];
 type ScanScope = Pick<Seed, "repo" | "scan" | "base" | "policy" | "model">;
 
 // Jobs saved before model selection used MiniMax-M4.
@@ -111,25 +114,107 @@ export function jobModel(job: Job) {
   return job.model ?? "minimax/MiniMax-M4";
 }
 
-function canCarry(job: Job, scope: ScanScope) {
+function carryCondition(job: Job) {
   if (
     job.intent ||
     job.pr ||
     job.published ||
     job.dependsOn ||
-    job.attempts >= maxAttempts ||
-    job.scan === scope.scan ||
-    job.policy !== scope.policy ||
-    jobModel(job) !== scope.model
+    job.attempts >= maxAttempts
   )
-    return false;
+    return;
   if (job.phase === "blocked" && job.delivery === "transient")
-    return job.failureStage === "propose" && !!scope.policy;
+    return job.failureStage === "propose" && job.policy ? "scan" : undefined;
+  if (
+    ["queued", "generating", "verify"].includes(job.phase) ||
+    (job.phase === "blocked" && job.last === "Stale base, issue or policy")
+  )
+    return "new-base";
+}
+function canCarry(job: Job, scope: ScanScope) {
+  const condition = carryCondition(job);
   return (
-    job.base !== scope.base &&
-    (["queued", "generating", "verify"].includes(job.phase) ||
-      (job.phase === "blocked" && job.last === "Stale base, issue or policy"))
+    condition !== undefined &&
+    job.scan !== scope.scan &&
+    job.policy === scope.policy &&
+    jobModel(job) === scope.model &&
+    (condition === "scan" || job.base !== scope.base)
   );
+}
+
+function guidance(job: Job) {
+  if (job.phase !== "blocked" && job.phase !== "exhausted") return;
+  const condition = carryCondition(job);
+  if (condition === "scan")
+    return {
+      recovery: "conditional",
+      reason: "Temporary model delivery failure",
+      next: "Check for a new eligible scan with the same model and policy. Resuming on the same commit requires the full group and matching rules.",
+    };
+  if (condition === "new-base" && job.policy)
+    return {
+      recovery: "conditional",
+      reason: "The previous eligibility check failed",
+      next: "Check the model, policy and findings against a newer commit. A new scan may create a replacement repair.",
+    };
+
+  // Journal text may contain private details. Emit only known labels and actions.
+  const manual = (reason: string, next: string) => ({
+    recovery: "manual",
+    reason,
+    next,
+  });
+  if (job.last === "Provider recovery deadline passed")
+    return manual(
+      job.last,
+      "Check provider availability and the last operation.",
+    );
+  if (job.last === "Model timed out" || job.last === "Model process exited")
+    return manual(
+      job.last,
+      "Delivery is uncertain. Check the last decision. The reserved attempt stays charged.",
+    );
+  if (job.delivery === "unavailable" || job.last === "Model unavailable")
+    return manual(
+      "Model unavailable",
+      "Check provider access and credentials for the configured model.",
+    );
+  if (job.last.startsWith("Patch declined ("))
+    return manual(
+      "Patch declined",
+      "Review the finding and its safeguards manually.",
+    );
+  const checkDraft =
+    "Check the draft revision, required checks and review state.";
+  if (job.last === "Draft handoff blocked") return manual(job.last, checkDraft);
+  if (job.failureStage && job.last !== "Model temporarily unavailable") {
+    const stage = {
+      propose: "Patch generation",
+      validate: "Patch validation",
+      commit: "Candidate commit",
+    }[job.failureStage];
+    return manual(
+      safeFailure(Error(job.last), stage + " failed"),
+      "Review the failed repair stage and proposed changes.",
+    );
+  }
+  if (job.phase === "exhausted" || job.attempts >= maxAttempts)
+    return manual(
+      "Repair budget exhausted",
+      "Review the failed attempts before repairing manually.",
+    );
+  if (job.last === "Draft replacement unconfirmed" || job.dependsOn)
+    return manual(
+      "Draft dependency",
+      "Check whether the original draft was replaced.",
+    );
+  if (job.pr || job.intent || job.published)
+    return manual("Draft or pending publication", checkDraft);
+  return {
+    recovery: "unknown",
+    reason: "Insufficient evidence",
+    next: "Check the saved job and delivery record before assuming a retry is possible.",
+  };
 }
 function reproduced(job: Job, seed: Seed) {
   if (
@@ -259,7 +344,14 @@ export class Store {
           const { id, phase, attempts, pr } = job;
           if (phase === "verified" || phase === "review") return [];
           return [
-            { id, phase, attempts, remaining: maxAttempts - attempts, pr },
+            {
+              id,
+              phase,
+              attempts,
+              remaining: maxAttempts - attempts,
+              pr,
+              guidance: guidance(job),
+            },
           ];
         });
       // Changing mode can leave an outstanding draft or retry in the old ledger.
@@ -352,9 +444,6 @@ export class Store {
         at: z.number(),
       }),
     ]);
-    const skipped = z.array(
-      z.strictObject({ id: z.string(), reason: z.string() }),
-    );
     const snapshots = modes.flatMap((mode) => {
       const path = join(directory({ repo, mode }, this.dir), "history.sqlite");
       if (!existsSync(path)) return [];
@@ -390,7 +479,9 @@ export class Store {
         .run(repo, JSON.stringify(rest), fingerprint);
       for (const scope of snapshots) {
         for (const row of scope.scans) {
-          const findings = skipped.parse(JSON.parse(String(row.skipped)));
+          const findings = skippedRecords.parse(
+            JSON.parse(String(row.skipped)),
+          );
           if (sensitive.test(JSON.stringify([id.parse(row.id), findings])))
             throw Error("Unsafe scan history");
           this.db
@@ -456,7 +547,7 @@ export class Ledger {
         "SELECT skipped FROM scans WHERE repository_id=? AND mode=? AND id=?",
       )
       .get(...this.scope, id);
-    return row && JSON.parse(String(row.skipped));
+    return row && skippedRecords.parse(JSON.parse(String(row.skipped)));
   }
   inspection(id: string): Inspection | undefined {
     if (

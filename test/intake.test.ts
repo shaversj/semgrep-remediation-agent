@@ -75,8 +75,12 @@ it("requires exact identity, rule metadata and current unignored status", () => 
       link({ ...issue, ...change }, run, app, files, rules, [hit]),
     ).toThrow();
   }
-  expect(() => link(issue, run, app, files, [{ id: "sql" }], [hit])).toThrow();
-  expect(() => link(issue, run, app, files, rules, [hit, hit])).toThrow();
+  expect(() => link(issue, run, app, files, [{ id: "sql" }], [hit])).toThrow(
+    "Rule outside security/vuln",
+  );
+  expect(() => link(issue, run, app, files, rules, [hit, hit])).toThrow(
+    "Ambiguous occurrence",
+  );
 });
 it("allows completed partial default-branch scans to trigger a full local baseline", async () => {
   const partial = { ...run, isFullScan: false };

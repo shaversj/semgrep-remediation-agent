@@ -7,11 +7,12 @@ import { repositoryFiles, repositoryInfo } from "./connect.js";
 import { hostEnv, semgrepImage } from "./container.js";
 import { remaining } from "./deadline.js";
 import { githubRequest } from "./github.js";
-import { findProject, semgrepRequest } from "./intake.js";
+import { findProject, linkFailures, semgrepRequest } from "./intake.js";
 import { ModelConfigurationError } from "./providers.js";
 import { policyRules, selectPacks, snapshot } from "./rules.js";
 import { Store } from "./state.js";
-import { sensitive } from "./tools.js";
+import type { Skipped } from "./state.js";
+import { safeFailure, sensitive } from "./tools.js";
 
 export function available(command: string, ...args: string[]) {
   try {
@@ -104,13 +105,78 @@ async function doctor(c: Config) {
   return { repo, mode, ready: issues.length === 0, issues };
 }
 
+const skipActions: Record<string, string> = {
+  ...linkFailures,
+  "Already recorded": "Check the existing repair before expecting new work.",
+  Unknown: "Compare the finding with the scan and local reproduction evidence.",
+  "Outside eligible status or branch":
+    "Check the finding status, project and primary branch.",
+  "No unique component":
+    "Check that exactly one approved component covers the file.",
+  "Excluded source path": "Check the file type and configured test roots.",
+  "Source unavailable for model":
+    "Check source access and file size without disabling sensitive data filters.",
+  "Diagnosis declined (already_protected)":
+    "Verify that the existing safeguard covers the finding.",
+  "Diagnosis declined (missing_context)":
+    "Check that the relevant callers are available for diagnosis.",
+  "Diagnosis declined (unsafe_change)":
+    "Review the proposed repair boundary manually.",
+  "Model unavailable": "Check provider access and credentials.",
+  "Model temporarily unavailable":
+    "Check provider availability before the next scan.",
+  "Model timed out": "Check model availability and request duration.",
+  "Diagnosis unavailable":
+    "Check the diagnosis inputs and provider availability.",
+};
+
+function safeId(id: string) {
+  return /^[\w-]+$/.test(id) && !sensitive.test(id);
+}
+
+function scanDetails(id: string, records: Skipped[]) {
+  const skipped = [];
+  let warning: string | undefined;
+  if (!records.length)
+    warning = "No skips recorded. This alone does not confirm inspection.";
+  for (const record of records) {
+    if (record.id === "scan:" + id && record.reason === "Stale base") {
+      warning = "Stale base. Check for a scan of the current branch tip.";
+      continue;
+    }
+    if (!safeId(record.id)) throw Error("Invalid finding ID");
+    const reason = Object.hasOwn(skipActions, record.reason)
+      ? record.reason
+      : safeFailure(Error(record.reason), "Unknown");
+    let reconsideration = "new-scan";
+    if (reason === "Already recorded") reconsideration = "existing-job";
+    else if (reason === "Unknown") reconsideration = "unknown";
+    skipped.push({
+      id: record.id,
+      reason,
+      reconsideration,
+      next: skipActions[reason] ?? skipActions["Diagnosis unavailable"],
+    });
+  }
+  return { id, skipped, warning };
+}
+
 export async function run([command, name, ...extra]: string[]) {
+  const [flag, scan] = extra;
+  const scanRequest =
+    command === "status" &&
+    name &&
+    flag === "--scan" &&
+    extra.length === 2 &&
+    safeId(scan);
   if (
     !["status", "doctor"].includes(command) ||
-    extra.length ||
+    (extra.length && !scanRequest) ||
     (name !== undefined && !repository.safeParse(name).success)
   ) {
-    console.error("Usage: npm run doctor|status [-- owner/repo]");
+    console.error(
+      "Usage: npm run doctor [-- owner/repo] or npm run status [-- owner/repo [--scan ID]]",
+    );
     return false;
   }
   const configs: Config[] = [];
@@ -128,15 +194,35 @@ export async function run([command, name, ...extra]: string[]) {
       for (const id of name ? [name] : ids) {
         try {
           const c = store.repository(id)!;
-          if (command === "status") rows.push(...store.status(c));
-          else configs.push(c);
+          if (command === "doctor") {
+            configs.push(c);
+            continue;
+          }
+          let details;
+          if (scan) {
+            const records = store.ledger(c).skipped(scan);
+            if (!records) {
+              console.error("Unknown scan for the active mode " + c.mode);
+              return false;
+            }
+            details = scanDetails(scan, records);
+          }
+          for (const row of store.status(c))
+            rows.push(row.active && details ? { ...row, scan: details } : row);
         } catch {
           ok = false;
           const repo =
             repository.safeParse(id).success && !sensitive.test(id)
               ? id
               : undefined;
-          rows.push({ repo, issues: ["Invalid saved settings or jobs"] });
+          rows.push({
+            repo,
+            issues: [
+              scan
+                ? "Invalid saved settings, jobs or scan"
+                : "Invalid saved settings or jobs",
+            ],
+          });
         }
       }
     }

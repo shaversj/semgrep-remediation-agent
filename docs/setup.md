@@ -160,6 +160,7 @@ After connecting or migrating, run either command with an exact repository name.
 ```sh
 npm run --silent doctor -- owner/repo
 npm run --silent status
+npm run --silent status -- owner/repo --scan 142
 ```
 
 Both commands read saved SQLite settings. They never import a file, create worker state or start a repair. If a worker holds the exclusive lock, retry between runs. Invalid arguments, an unknown repository or unreadable state cause a nonzero exit.
@@ -169,6 +170,22 @@ Both commands read saved SQLite settings. They never import a file, create worke
 Doctor requests no write token, even for `publish`. It does not pull images, execute checks, run a scanner, call a model or test a GitHub write. A passing result still requires a pilot to confirm actual access to the scanner and model. Missing connections or any failed check give a nonzero exit.
 
 **Status** needs no credentials or network. Each repository shows its active mode, scheduling flag, scan count and separate totals for pending, blocked and exhausted jobs. Inactive modes with outstanding jobs appear in separate rows with `active: false`. Each job shows its ID, phase, PR number when present, attempts used and remaining budget. A blocked job can have attempts left without being eligible to retry. Verified fixes and jobs handed off for review are omitted. An empty registry returns `[]`. Blocked or exhausted jobs alone do not cause a command failure.
+
+Blocked and exhausted jobs include `guidance.reason`, `guidance.next` and `guidance.recovery`. Use `recovery` to decide whether to wait or intervene.
+
+| Recovery | Meaning |
+| --- | --- |
+| `conditional` | A new eligible scan may resume the job or start a replacement on a newer commit. The worker rechecks the model, policy, findings and draft ownership. Check the mode and scheduling flag before expecting a run. |
+| `manual` | Investigate the reported condition. The saved job cannot resume automatically. |
+| `unknown` | The saved evidence is insufficient to advise a retry. |
+
+**Skipped findings.** Pass the repository and `--scan` with a recorded Semgrep scan ID. Only the active mode’s row gains a `scan` object. An unknown scan in that mode causes a nonzero exit. Each entry in `scan.skipped` gives the finding ID, reason, next action and `reconsideration`.
+
+- `new-scan` means a later eligible scan can reconsider the finding. Restarting the worker does not replay a completed scan.
+- `existing-job` means the worker already recorded work for the finding. Check that repair first.
+- `unknown` means the saved reason is ambiguous or unrecognized.
+
+Read `scan.warning` for a stale commit or an empty record. The worker can mark older scans as historical without inspecting them, so an empty list alone cannot establish that an inspection finished.
 
 ## Rollout
 
@@ -181,8 +198,8 @@ Doctor requests no write token, even for `publish`. It does not pull images, exe
 
 ## When a model request fails
 
-No retry configuration is needed. Flue handles temporary errors within the 180-second request deadline. Check the private `scans` table for skipped diagnoses after a nonzero exit. A new eligible scan may reconsider them. Restarting the schedule does not retry a completed scan.
+No retry configuration is needed. Flue handles temporary errors within the 180-second request deadline. After a nonzero exit, check [status for the affected scan](#check-readiness-and-progress) to see skipped diagnoses.
 
-For a blocked proposal, check `failureStage`, `last` and `attempts`. A confirmed `Model temporarily unavailable` block can [resume on a fresh scan](architecture.md#recovery) with the same model, policy and clear draft ownership. For `Model unavailable`, check the selected provider’s access and credentials. A rejected key or unknown failure stays blocked. A timeout or lost child reply keeps the reserved attempt.
+For a blocked proposal, check the job’s guidance. A confirmed temporary delivery failure before a decision can [resume on a fresh scan](architecture.md#recovery) with the same model, policy and clear draft ownership. For `Model unavailable`, check the selected provider’s access and credentials. A rejected key or unknown failure stays blocked. A timeout or lost child reply keeps the reserved attempt.
 
 Disable scheduling and revoke App access to stop. Keep the Git objects, scan records and history private for reconciliation. Never clear history to reset retry budgets.

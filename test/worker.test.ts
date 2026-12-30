@@ -400,6 +400,27 @@ it("requires a newly reproduced scan before resuming a transient proposal with t
     saved.close();
   }
 });
+it("records why inspection could not associate or reproduce a finding", async () => {
+  const { c, ask, getIssues } = scanFixture({ mode: "inspect" });
+  const [issue] = await getIssues();
+  getIssues.mockResolvedValue([
+    { ...issue, lastSeenScan: { id: "7" } },
+    { ...issue, id: "missing", line: 2 },
+    { ...issue, id: "rule", rulePath: "not-pinned" },
+  ]);
+  await run();
+  const saved = openLedger(c);
+  try {
+    expect(saved.skipped("8")).toEqual([
+      { id: issue.id, reason: "Scan association unavailable" },
+      { id: "missing", reason: "Finding not reproduced" },
+      { id: "rule", reason: "Rule unavailable" },
+    ]);
+    expect(ask).not.toHaveBeenCalled();
+  } finally {
+    saved.close();
+  }
+});
 it("keeps inspect free of model and publication calls", async () => {
   const { ask, scan, publish, c, base } = scanFixture({ mode: "inspect" });
   await run();
